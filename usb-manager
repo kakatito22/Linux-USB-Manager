@@ -1,0 +1,275 @@
+#!/bin/bash
+
+# ==============================================================================
+# arch-usb-manager: Gestor inteligente de reparación y montaje USB para Arch Linux
+# ==============================================================================
+
+BASE_MOUNT="/mnt/usb"
+REAL_UID=${SUDO_UID:-$(id -u)}
+REAL_GID=${SUDO_GID:-$(id -g)}
+
+mostrar_ayuda() {
+    echo "Uso: sudo usb-manager [OPCIÓN]"
+    echo ""
+    echo "Opciones:"
+    echo "  (sin opciones)   Verifica dependencias, repara errores y monta los USB en $BASE_MOUNT/<Etiqueta>"
+    echo "  -r, --repair     Solo analiza y repara las particiones USB desmontadas (sin montar)"
+    echo "  -u, --umount     Sincroniza, desmonta todas las unidades en $BASE_MOUNT y limpia carpetas vacías"
+    echo "  -l, --list       Muestra los discos y particiones USB detectados actualmente"
+    echo "  -h, --help       Muestra esta ayuda"
+}
+
+verificar_root() {
+    if [ "$EUID" -ne 0 ]; then
+        echo "❌ Error: Esta acción requiere privilegios de administrador."
+        echo "👉 Ejecuta: sudo $0 $*"
+        exit 1
+    fi
+}
+
+instalar_dependencias() {
+    local paquetes_a_instalar=()
+
+    if command -v pacman &> /dev/null; then
+        # --- ARCH LINUX / MANJARO / ENDEAVOUROS ---
+        declare -A deps_arch=(
+            ["ntfsfix"]="ntfsprogs"
+            ["mount.ntfs-3g"]="ntfs-3g"
+            ["fsck.exfat"]="exfatprogs"
+            ["fsck.vfat"]="dosfstools"
+            ["e2fsck"]="e2fsprogs"
+        )
+        for cmd in "${!deps_arch[@]}"; do
+            if ! command -v "$cmd" &> /dev/null; then
+                paquetes_a_instalar+=("${deps_arch[$cmd]}")
+            fi
+        done
+
+        if [ ${#paquetes_a_instalar[@]} -ne 0 ]; then
+            echo "📦 [Arch] Instalando: ${paquetes_a_instalar[*]}..."
+            pacman -Sy --needed --noconfirm "${paquetes_a_instalar[@]}" || exit 1
+        fi
+
+    elif command -v apt-get &> /dev/null; then
+        # --- DEBIAN / UBUNTU / LINUX MINT ---
+        declare -A deps_deb=(
+            ["ntfsfix"]="ntfs-3g"
+            ["mount.ntfs-3g"]="ntfs-3g"
+            ["fsck.exfat"]="exfatprogs"
+            ["fsck.vfat"]="dosfstools"
+            ["e2fsck"]="e2fsprogs"
+        )
+        for cmd in "${!deps_deb[@]}"; do
+            if ! command -v "$cmd" &> /dev/null; then
+                # Evitar duplicar ntfs-3g en la lista
+                if [[ ! " ${paquetes_a_instalar[*]} " =~ " ${deps_deb[$cmd]} " ]]; then
+                    paquetes_a_instalar+=("${deps_deb[$cmd]}")
+                fi
+            fi
+        done
+
+        if [ ${#paquetes_a_instalar[@]} -ne 0 ]; then
+            echo "📦 [Debian/Ubuntu] Instalando: ${paquetes_a_instalar[*]}..."
+            apt-get update -qq && apt-get install -y "${paquetes_a_instalar[@]}" || exit 1
+        fi
+    else
+        echo "⚠️  Gestor de paquetes no soportado automáticamente. Verifica que tienes instaladas las herramientas fsck/ntfs-3g."
+    fi
+}
+
+
+listar_usb() {
+    local discos_usb=($(lsblk -d -n -o NAME,TRAN | awk '$2=="usb" {print $1}'))
+    if [ ${#discos_usb[@]} -eq 0 ]; then
+        echo "❌ No se encontraron dispositivos USB conectados."
+        exit 0
+    fi
+    echo "🎯 Dispositivos USB conectados:"
+    echo "--------------------------------------------------------"
+    for disco in "${discos_usb[@]}"; do
+        lsblk -o NAME,SIZE,LABEL,FSTYPE,MOUNTPOINT "/dev/$disco"
+        echo "--------------------------------------------------------"
+    done
+}
+
+reparar_particion() {
+    local dev_path="$1"
+    local fstype="$2"
+
+    case "$fstype" in
+        ntfs)
+            echo "   🛠️  Limpiando dirty bit en NTFS ($dev_path)..."
+            ntfsfix -d "$dev_path" > /dev/null
+            ;;
+        exfat)
+            echo "   🛠️  Verificando sistema exFAT ($dev_path)..."
+            fsck.exfat -p "$dev_path" > /dev/null
+            ;;
+        vfat|fat32)
+            echo "   🛠️  Verificando sistema FAT32 ($dev_path)..."
+            fsck.vfat -a "$dev_path" > /dev/null
+            ;;
+        ext4|ext3|ext2)
+            echo "   🛠️  Verificando sistema $fstype ($dev_path)..."
+            e2fsck -p "$dev_path" > /dev/null
+            ;;
+        *)
+            echo "   ℹ️  Formato [$fstype] sin reparación automática requerida."
+            ;;
+    esac
+}
+
+montar_particion() {
+    local part="$1"
+    local dev_path="/dev/$part"
+    local fstype="$2"
+
+    local etiqueta
+    etiqueta=$(lsblk -n -o LABEL "$dev_path" | tr ' ' '_' | tr -d '/')
+    local nombre_carpeta="${etiqueta:-$part}"
+    local destino="$BASE_MOUNT/$nombre_carpeta"
+
+    if mountpoint -q "$destino" 2>/dev/null; then
+        destino="${destino}_${part}"
+    fi
+
+    mkdir -p "$destino"
+
+    case "$fstype" in
+        ntfs)
+            mount -t ntfs-3g -o "uid=$REAL_UID,gid=$REAL_GID" "$dev_path" "$destino"
+            ;;
+        exfat|vfat|fat32)
+            mount -o "uid=$REAL_UID,gid=$REAL_GID" "$dev_path" "$destino"
+            ;;
+        *)
+            mount "$dev_path" "$destino"
+            ;;
+    esac
+
+    if [ $? -eq 0 ]; then
+        echo "   🎉 Montado en: $destino"
+    else
+        echo "   ❌ Error al montar $dev_path"
+        rmdir "$destino" 2>/dev/null
+    fi
+}
+
+desmontar_todo() {
+    verificar_root "$@"
+    echo "🔌 Desmontando unidades en $BASE_MOUNT..."
+    echo "--------------------------------------------------------"
+
+    if [ ! -d "$BASE_MOUNT" ]; then
+        echo "ℹ️  La carpeta $BASE_MOUNT no existe."
+        exit 0
+    fi
+
+    sync
+    local desmontados=0
+
+    for carpeta in "$BASE_MOUNT"/*; do
+        [ -e "$carpeta" ] || continue
+
+        if mountpoint -q "$carpeta"; then
+            echo "⏏️  Desmontando $carpeta..."
+            if umount "$carpeta"; then
+                echo "✅ Desmontado correctamente."
+                rmdir "$carpeta" 2>/dev/null
+                ((desmontados++))
+            else
+                echo "❌ No se pudo desmontar $carpeta (¿está en uso por alguna terminal o programa?)."
+            fi
+        elif [ -d "$carpeta" ]; then
+            rmdir "$carpeta" 2>/dev/null && echo "🧹 Carpeta vacía eliminada: $carpeta"
+        fi
+    done
+
+    rmdir "$BASE_MOUNT" 2>/dev/null
+
+    if [ $desmontados -eq 0 ]; then
+        echo "ℹ️  No había ningún disco montado en $BASE_MOUNT."
+    else
+        echo "--------------------------------------------------------"
+        echo "🎉 Listo. Ya puedes desconectar tus discos USB con seguridad."
+    fi
+}
+
+procesar_usb() {
+    local modo="$1" # "todo" o "solo_reparar"
+    verificar_root "$@"
+    instalar_dependencias
+
+    local discos_usb=($(lsblk -d -n -o NAME,TRAN | awk '$2=="usb" {print $1}'))
+
+    if [ ${#discos_usb[@]} -eq 0 ]; then
+        echo "❌ No se encontraron discos duros externos o USB conectados."
+        exit 0
+    fi
+
+    echo "🎯 Se encontraron ${#discos_usb[@]} dispositivo(s) USB físico(s)."
+    echo "--------------------------------------------------------"
+
+    for disco in "${discos_usb[@]}"; do
+        echo "🔎 Analizando /dev/$disco..."
+        local particiones=($(lsblk -r -n -o NAME,TYPE "/dev/$disco" | awk '$2=="part" {print $1}'))
+
+        if [ ${#particiones[@]} -eq 0 ]; then
+            echo "   ⚠️  Este dispositivo no tiene particiones válidas."
+            echo "--------------------------------------------------------"
+            continue
+        fi
+
+        for part in "${particiones[@]}"; do
+            local dev_path="/dev/$part"
+
+            if findmnt -n "$dev_path" &> /dev/null; then
+                local punto_actual
+                punto_actual=$(findmnt -n -o TARGET "$dev_path")
+                echo "   ✅ $dev_path ya está montada en: [$punto_actual] (saltando reparación)."
+                continue
+            fi
+
+            local fstype
+            fstype=$(lsblk -r -n -o FSTYPE "$dev_path" | tr -d ' ')
+
+            if [ -z "$fstype" ]; then
+                echo "   • $dev_path: [Sin formato o desconocido] -> Saltando."
+                continue
+            fi
+
+            echo "   • Partición $dev_path | Formato: [$fstype]"
+            reparar_particion "$dev_path" "$fstype"
+
+            if [ "$modo" == "todo" ]; then
+                montar_particion "$part" "$fstype"
+            fi
+        done
+        echo "--------------------------------------------------------"
+    done
+    echo "✨ Proceso finalizado."
+}
+
+# --- CONTROL DE ARGUMENTOS ---
+case "$1" in
+    -h|--help)
+        mostrar_ayuda
+        ;;
+    -l|--list)
+        listar_usb
+        ;;
+    -u|--umount)
+        desmontar_todo "$@"
+        ;;
+    -r|--repair)
+        procesar_usb "solo_reparar"
+        ;;
+    "")
+        procesar_usb "todo"
+        ;;
+    *)
+        echo "❌ Opción no reconocida: $1"
+        mostrar_ayuda
+        exit 1
+        ;;
+esac
